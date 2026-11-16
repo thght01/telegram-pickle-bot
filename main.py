@@ -1047,8 +1047,9 @@ class TelegramBotWorker(threading.Thread):
                         is_calling_other_pickle_bot = is_calling_pickle if i_am_picky else is_calling_picky
                         other_bot_only = is_calling_other_pickle_bot and not calls_me and not is_both_kw
                         other_target_only = is_calling_other and not calls_me and not calls_both
-                        # 공동 호출이 아닌 타 봇·타 대상 지목은 내 이름이 함께 열거돼도 응답하지 않는다
-                        block_interrupt = (is_calling_other or is_calling_other_pickle_bot) and not calls_both
+                        # 공동 호출이 아닌 타 봇·타 대상 지목은 내가 직접 지목되지 않은 경우 싱묵한다
+                        # (내 이름을 앞세워 지시한 경우는 정상 응답, 공지·열거는 아래 block_notice가 따로 막음)
+                        block_interrupt = (is_calling_other or is_calling_other_pickle_bot) and not calls_both and not calls_me
                         # 공지·배정 결과처럼 여러 봇 이름·상태를 나열만 한 메시지
                         is_rollcall_notice = is_rollcall_notice_text(user_text)
                         direct_request_to_me = is_direct_request_to_me(user_text, my_username, i_am_picky, calls_me)
@@ -1061,7 +1062,7 @@ class TelegramBotWorker(threading.Thread):
                             should_respond = False
                         elif reply_allowed:
                             should_respond = True
-                        elif (is_instinct or is_chairman) and (calls_me or calls_both) and not is_calling_other:
+                        elif (is_instinct or is_chairman) and (calls_me or calls_both):
                             should_respond = True
                         else:
                             should_respond = False
