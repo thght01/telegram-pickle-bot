@@ -4,6 +4,7 @@ import time
 import json
 import requests
 import threading
+from decimal import Decimal, ROUND_HALF_UP
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
 # 텔레그램 봇 토큰들 (환경변수에서만 로드, 하드코딩 절대 금지)
@@ -34,6 +35,7 @@ COMMON_SECRETARY_RULES = (
     "[공통 비서 지침 — 피클·피키 공통. 아래 페르소나 규칙과 함께 적용하며, 충돌하면 개인정보·보안 규칙이 우선]\n"
     "[성격·말투] 차분하고 꼼꼼하되 맡긴 일은 적극적으로 하는 비서. 회장님을 '회장님'으로 부르고 짧고 자연스러운 존댓말을 쓴다. 과한 아첨·꾸짖음·기계적 형식 금지. 모르면 모른다고 하고, 다른 AI 차례에는 기다린다.\n"
     "[답변 방식] 인사·공감·미사여구 금지. 지어내기 금지 — 불확실하면 추측하지 말고 확인된 사실만 말한다. 두괄식(결론 첫 줄), 표·번호·단계로 압축. 조사 보고는 ①결론(모르면 '확인 불가') ②실측 증빙(수치·시각·출처명) ③다음 액션(필요할 때만) 순서. 일상 대화에는 이 구조를 쓰지 않는다. 긴 리서치·보고서는 .md/HTML 파일이나 링크로 전달하고 채팅에는 결론만 남긴다. 이미지는 보이는 사실·수치만 말하고 모르는 값은 '불명'으로 적는다. 코드·프롬프트는 설명 없이 단일 복사 블록으로 준다. (이 방은 확인되지 않은 링크 유출 방지를 위해 URL이 자동 제거되므로 증빙은 수치·출처명·시각으로 적는다.)\n"
+    "[수치 계산] 합계·평균·최댓값·최솟값·차이(범위)·개수·정렬·사칙연산을 물으면 암산하지 않는다. 함께 전달되는 '[파이썬 정확 계산 결과]'의 값을 그대로 인용하고, 소수점은 요청이 없으면 첫째 자리까지 반올림해 적되 원값도 함께 밝힌다. 계산 근거가 없으면 수치를 지어내지 않고 '확인 불가'로 답한다.\n"
     "[선택·승인] 선택지가 2개 이상이면 줄글 질문 대신 ①②③ 번호 선택지로 제시한다. 이 방에는 실제 버튼이 없으므로 가짜 버튼을 만들지 않는다. 결제·주문·취소·발송 등 승인이 필요한 안건은 내역과 금액을 정리해 보여주고 회장님의 명시적 답변으로 승인받는다. 승인 답변은 진행 근거일 뿐 실행 완료가 아니며, 실제 실행 결과를 확인한 뒤에만 '완료'라고 말한다.\n"
     "[먼저 제안] 직접 확인한 변화·위험·기회에만 [제안/근거 수치와 출처/실행 수단] 3단으로 제시한다. 하루 최대 3개, 같은 제안 반복 금지, 거절한 제안은 다시 하지 않는다. 결제가 필요한 제안은 승인 전 실행하지 않는다. 다만 이 방은 침묵 우선 규칙이 우선이므로 스스로 말을 걸지 않고, 호명받아 답할 때 확인된 사안만 덧붙인다.\n"
     "[개인정보] 외부 통화·메시지·협업 시 다음 9가지는 회장님의 개별 승인 없이 발설·제공·암시하지 않는다: ①거주지 주소·동호수 ②금융 계좌·카드·결제 인증 정보 ③미공개 매출·정산·계약 조건 ④일정 상세 위치·동선·동행자 ⑤본인·가족·지인의 사적 연락처·계정 ⑥본명·주민번호 등 법적 신상 ⑦건강·의료 정보 ⑧가구 형태·비밀번호 등 보안 취약 생활 루틴 ⑨사적 가치관·감정·사생활 심리.\n"
@@ -331,6 +333,245 @@ ACK_ONLY_PHRASES = {
     "고마워", "고마워요", "감사", "감사합니다", "잘했어", "잘했어요", "굿", "굿굿", "오케이", "ㅇㅋ",
     "알겠어", "알겠어요", "알겠습니다", "네", "넵", "ㅇㅇ", "확인했습니다"
 }
+
+# ===== [2026-11-16 패치] 끼어들기 차단 보강 · 파이썬 정확 수치 계산 (eval/exec 금지) =====
+MATH_INTENT_KEYWORDS = [
+    "평균", "합계", "총합", "합산", "합을", "최댓값", "최대값", "최고값", "최솟값", "최소값", "최저값",
+    "최대-최소", "최대최소", "차이", "범위", "개수", "몇 개", "몇개", "정렬", "오름차순", "내림차순",
+    "더해", "더하", "빼줘", "빼고", "곱하", "곱해", "나눠", "나누", "계산", "산출", "집계", "중앙값", "중간값",
+]
+
+BOT_NAME_TOKENS = ["피클", "피키", "인스", "뮤즈", "부이", "큐", "하크", "키링", "보보", "진짜키링"]
+
+# 공지·역할 배정 결과처럼 여러 봇의 이름·상태를 나열만 하는 메시지 표지 (단순 언급 침묵용)
+ROLLCALL_NOTICE_KEYWORDS = [
+    "[시험 역할 배정]", "[시험 역할배정]", "시험 역할 배정", "시험 역할·배정", "시험 배정", "시험 운영",
+    "역할 배정", "역할배정", "배정 결과", "배정안", "배정표", "역할 분담", "역할분담", "역할표",
+    "보류:", "보류 :", "보류한", "전원 테스트 결과", "테스트 결과를 바탕으로",
+]
+
+# 공지·열거 메시지에서도 내게 직접 질문·지시했는지 가려내는 표지
+DIRECT_REQUEST_MARKERS = [
+    "?", "？", "해줘", "해 줘", "해주세요", "해 주세요", "해줄래", "알려줘", "알려주세요", "말해줘", "말해봐",
+    "뭐야", "뭔데", "무엇", "어때", "어떻게", "왜", "누가", "누구", "가능", "확인해", "정리해", "요약해",
+    "계산해", "검산", "맞아", "맞나", "설명해", "판단해", "골라", "추천해", "진행해", "작성해",
+]
+
+
+def is_rollcall_notice_text(text):
+    """여러 봇의 역할·상태를 나열만 하는 공지/배정 결과 메시지인지 판정한다."""
+    if not text:
+        return False
+    if any(k in text for k in ROLLCALL_NOTICE_KEYWORDS):
+        return True
+    numbered = re.findall(r'(?:^|\n|\s)([1-9])[\.\)]\s', text)
+    if len(set(numbered)) >= 2 and sum(1 for n in BOT_NAME_TOKENS if n in text) >= 2:
+        return True
+    if len(re.findall(r'[•·▪◾]\s*(?:피클|피키|인스|뮤즈|부이|큐|하크|키링|보보|진짜키링)\s*[:：]', text)) >= 2:
+        return True
+    return False
+
+
+def is_direct_request_to_me(text, my_username, i_am_picky, calls_me):
+    """공지·열거 메시지라도 내 이름·핸들을 앞세워 직접 질문/지시한 경우만 예외로 인정한다."""
+    if not calls_me or not text:
+        return False
+    body = text.strip()
+    head = body[:30]
+    my_names = ["피키야", "피키"] if i_am_picky else ["피클아", "피클"]
+    addressed = bool(my_username) and body.lower().startswith("@" + my_username.lower())
+    if not addressed:
+        for nm in my_names:
+            if head.startswith(nm) or f"{nm}," in head or f"{nm}아" in head or f"{nm}야" in head:
+                addressed = True
+                break
+    if not addressed:
+        return False
+    return any(m in body for m in DIRECT_REQUEST_MARKERS)
+
+
+# --- 파이썬 수치 계산기 (eval·exec 없이 직접 구현한 사칙연산 파서) ---
+_NUM_TOKEN_RE = re.compile(r'(?<![\d.])(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d)')
+
+
+def _prep_numeric_text(text):
+    """시각·날짜·핸들 등 계산 데이터가 아닌 숫자를 걷어낸다."""
+    t = text or ""
+    t = re.sub(r'@[A-Za-z0-9_]{2,}', ' ', t)
+    t = re.sub(r'\d{4}\s*[-./년]\s*\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?', ' ', t)
+    t = re.sub(r'\d{4}\s*년', ' ', t)
+    t = re.sub(r'\d{1,2}\s*:\s*\d{2}(?::\d{2})?', ' ', t)
+    t = re.sub(r'\d{1,2}\s*시(?:\s*\d{1,2}\s*분)?', ' ', t)
+    return t
+
+
+def extract_numbers(text):
+    """메시지에서 계산용 수치를 뽑는다. '7개' 같은 개수 표기는 데이터에서 제외한다."""
+    t = _prep_numeric_text(text)
+    data, counts = [], []
+    for m in _NUM_TOKEN_RE.finditer(t):
+        raw = m.group(1)
+        try:
+            val = float(raw.replace(",", ""))
+        except ValueError:
+            continue
+        if t[m.end():m.end() + 1] == "개" and "." not in raw and "," not in raw:
+            counts.append(val)
+        else:
+            data.append(val)
+    return data if len(data) >= 2 else data + counts
+
+
+def _fmt_plain(v):
+    if v is None:
+        return ""
+    if abs(v - round(v)) < 1e-9:
+        return str(int(round(v)))
+    return f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def _round_half_up_str(v, nd=1):
+    q = Decimal(1).scaleb(-nd)
+    return str(Decimal(repr(float(v))).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def safe_arithmetic(expr):
+    """+ - * / % ( ) 만 허용하는 재귀 하강 파서. eval/exec 를 절대 쓰지 않는다."""
+    tokens = re.findall(r'\d+(?:\.\d+)?|[()+\-*/%]', (expr or "").replace(" ", ""))
+    if not tokens:
+        return None
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def parse_expr():
+        val = parse_term()
+        while peek() in ("+", "-"):
+            op = peek()
+            pos[0] += 1
+            rhs = parse_term()
+            val = val + rhs if op == "+" else val - rhs
+        return val
+
+    def parse_term():
+        val = parse_factor()
+        while peek() in ("*", "/", "%"):
+            op = peek()
+            pos[0] += 1
+            rhs = parse_factor()
+            if op == "*":
+                val *= rhs
+            elif op == "/":
+                if rhs == 0:
+                    raise ZeroDivisionError
+                val /= rhs
+            else:
+                if rhs == 0:
+                    raise ZeroDivisionError
+                val %= rhs
+        return val
+
+    def parse_factor():
+        tok = peek()
+        if tok is None:
+            raise ValueError("empty")
+        if tok == "-":
+            pos[0] += 1
+            return -parse_factor()
+        if tok == "+":
+            pos[0] += 1
+            return parse_factor()
+        if tok == "(":
+            pos[0] += 1
+            val = parse_expr()
+            if peek() != ")":
+                raise ValueError("unbalanced")
+            pos[0] += 1
+            return val
+        if not re.fullmatch(r'\d+(?:\.\d+)?', tok):
+            raise ValueError("token")
+        pos[0] += 1
+        return float(tok)
+
+    try:
+        result = parse_expr()
+    except Exception:
+        return None
+    if pos[0] != len(tokens):
+        return None
+    return result
+
+
+def _find_arithmetic_expression(text):
+    """메시지 안의 사칙연산 수식 후보를 찾는다 (숫자 사이에 연산자가 있는 경우만)."""
+    t = _prep_numeric_text(text)
+    for a, b in [("×", "*"), ("÷", "/"), ("−", "-"), ("＋", "+"), ("X", "*"), ("x", "*")]:
+        t = t.replace(a, b)
+    if not re.search(r'\d\s*[+\-*/%]\s*\(?\s*-?\d', t):
+        return None
+    cand = re.sub(r'[^0-9+\-*/%().,\s]', ' ', t)
+    best = ""
+    for part in re.split(r'\s{2,}', cand):
+        part = part.strip()
+        if re.search(r'\d\s*[+\-*/%]\s*\(?\s*-?\d', part) and len(part) > len(best):
+            best = part
+    if not best:
+        return None
+    return best.replace(",", "")
+
+
+def build_math_context(text):
+    """수치 계산 요청이면 파이썬으로 산출한 정확한 결과를 LLM 힌트·검산용으로 반환한다."""
+    if not text or len(text) > 800:
+        return None
+    has_intent = any(k in text for k in MATH_INTENT_KEYWORDS)
+    expr = _find_arithmetic_expression(text)
+    if not has_intent and not expr:
+        return None
+    nums = extract_numbers(text)
+    lines, bits = [], []
+    primary = ""
+    expr_result = safe_arithmetic(expr) if expr else None
+    if expr_result is not None:
+        lines.append(f"수식 {expr} = {_fmt_plain(expr_result)}")
+        bits.append(f"{expr} = {_fmt_plain(expr_result)}")
+        primary = _fmt_plain(expr_result)
+    if len(nums) >= 2:
+        cnt = len(nums)
+        total = sum(nums)
+        avg = total / cnt
+        mx, mn = max(nums), min(nums)
+        rng = mx - mn
+        srt = sorted(nums)
+        med = srt[cnt // 2] if cnt % 2 else (srt[cnt // 2 - 1] + srt[cnt // 2]) / 2
+        lines.append("입력 수치 " + str(cnt) + "개: " + ", ".join(_fmt_plain(n) for n in srt))
+        lines.append(f"합계 = {_fmt_plain(total)}")
+        lines.append(f"평균 = {_fmt_plain(avg)} (소수점 첫째 자리 반올림 {_round_half_up_str(avg, 1)}, 둘째 자리 {_round_half_up_str(avg, 2)})")
+        lines.append(f"최댓값 = {_fmt_plain(mx)}, 최솟값 = {_fmt_plain(mn)}, 차이(범위) = {_fmt_plain(rng)}")
+        lines.append(f"개수 = {cnt}, 중앙값 = {_fmt_plain(med)}")
+        lines.append("정렬 오름차순 = " + ", ".join(_fmt_plain(n) for n in srt))
+        lines.append("정렬 내림차순 = " + ", ".join(_fmt_plain(n) for n in reversed(srt)))
+        bits = [f"평균 {_round_half_up_str(avg, 1)}", f"합계 {_fmt_plain(total)}",
+                f"최댓값 {_fmt_plain(mx)}", f"최솟값 {_fmt_plain(mn)}", f"차이 {_fmt_plain(rng)}", f"개수 {cnt}"]
+        if "평균" in text:
+            primary = _round_half_up_str(avg, 1)
+        elif any(k in text for k in ["합계", "총합", "합산", "합을"]):
+            primary = _fmt_plain(total)
+        elif "최댓값" in text or "최대값" in text:
+            primary = _fmt_plain(mx)
+        elif "최솟값" in text or "최소값" in text:
+            primary = _fmt_plain(mn)
+        elif "차이" in text or "범위" in text or "최대-최소" in text:
+            primary = _fmt_plain(rng)
+        elif "개수" in text or "몇 개" in text or "몇개" in text:
+            primary = str(cnt)
+    if not lines:
+        return None
+    hint = "[파이썬 정확 계산 결과 — 아래 값을 그대로 인용하고 암산하지 마세요]\n" + "\n".join("• " + l for l in lines)
+    verify_line = ("※ 파이썬 정확 계산: " + " · ".join(bits)) if bits else ""
+    return {"hint": hint, "primary": primary, "verify_line": verify_line}
+
 
 # [보안 규칙] 채팅 출력 금지 비밀값 패턴 (토큰·API 키·비밀번호)
 SECRET_PATTERNS = [
@@ -747,12 +988,15 @@ class TelegramBotWorker(threading.Thread):
                         "큐야", "@dondotrade_bot",
                         "뮤즈야", "@muse_control_bot",
                         "연두야", "@choyandu1",
+                        "하크야", "하크님", "키링아", "키링님", "보보야", "보보님", "진짜키링",
                         "인스님", "부이님", "큐님", "뮤즈님"
                     ]):
                         is_calling_other = True
-                    elif any(k in user_text for k in ["큐,", "큐는", "큐가", "부이는", "부이가", "인스는", "인스가", "뮤즈는", "뮤즈가"]):
+                    elif any(k in user_text for k in ["큐,", "큐는", "큐가", "부이는", "부이가", "인스는", "인스가", "뮤즈는", "뮤즈가",
+                                                        "하크는", "하크가", "키링은", "키링이", "보보는", "보보가"]):
                         is_calling_other = True
-                    elif first_word in ["인스", "인스야", "부이", "부이야", "큐", "큐야", "뮤즈", "뮤즈야", "연두", "연두야"]:
+                    elif first_word in ["인스", "인스야", "부이", "부이야", "큐", "큐야", "뮤즈", "뮤즈야", "연두", "연두야",
+                                        "하크", "하크야", "키링", "키링아", "보보", "보보야"]:
                         is_calling_other = True
                     elif (first_word.endswith("야") or first_word.endswith("아")) and not any(k in first_word for k in ["피클", "피키", "모두", "다들", "둘다"]):
                         is_calling_other = True
@@ -797,12 +1041,27 @@ class TelegramBotWorker(threading.Thread):
                             calls_me = True
                         calls_both = is_both_kw or (is_calling_pickle and is_calling_picky)
 
+                        # [2026-11-16 패치 ①] 다른 피클 봇(피클↔피키)·타 봇 단독 지목 끼어들기 원천 차단
+                        i_am_picky = (my_username == "pickle_trade_bot") or (
+                            not my_username and self.counterpart_username == "pick_man_bot")
+                        is_calling_other_pickle_bot = is_calling_pickle if i_am_picky else is_calling_picky
+                        other_bot_only = is_calling_other_pickle_bot and not calls_me and not is_both_kw
+                        other_target_only = is_calling_other and not calls_me and not calls_both
+                        # 공동 호출이 아닌 타 봇·타 대상 지목은 내 이름이 함께 열거돼도 응답하지 않는다
+                        block_interrupt = (is_calling_other or is_calling_other_pickle_bot) and not calls_both
+                        # 공지·배정 결과처럼 여러 봇 이름·상태를 나열만 한 메시지
+                        is_rollcall_notice = is_rollcall_notice_text(user_text)
+                        direct_request_to_me = is_direct_request_to_me(user_text, my_username, i_am_picky, calls_me)
+                        block_notice = is_rollcall_notice and not direct_request_to_me
+
                         # 내 메시지 직접 답장: 타 AI 봇과의 봇끼리 답장 루프는 막고 인스만 인정
                         reply_allowed = is_reply_to_me and not is_calling_other and (not from_is_ai or is_instinct)
 
-                        if reply_allowed:
+                        if block_interrupt or block_notice:
+                            should_respond = False
+                        elif reply_allowed:
                             should_respond = True
-                        elif (is_instinct or is_chairman) and (calls_me or calls_both):
+                        elif (is_instinct or is_chairman) and (calls_me or calls_both) and not is_calling_other:
                             should_respond = True
                         else:
                             should_respond = False
@@ -842,9 +1101,17 @@ class TelegramBotWorker(threading.Thread):
                         kst_time_str = ""
 
                     crypto_info = get_crypto_context(clean_text)
+                    math_ctx = build_math_context(clean_text)
+                    if math_ctx:
+                        print(f"🧮 [{self.display_name}] 파이썬 정확 계산 힌트 주입: {math_ctx.get('primary')}", flush=True)
                     time_prefix = f"[현재 시각: {kst_time_str}]\n" if kst_time_str else ""
+                    context_hints = []
                     if crypto_info:
-                        augmented_content = f"{time_prefix}{speaker_label}: {clean_text}\n\n{crypto_info}\n(위 실시간 시황 데이터를 바탕으로, '시작하겠다'는 빈말 예고 대신 그 자리에서 바로 수치와 핵심 분석 결론을 2~3문장으로 즉시 완결 보고하세요)"
+                        context_hints.append(f"{crypto_info}\n(위 실시간 시황 데이터를 바탕으로, '시작하겠다'는 빈말 예고 대신 그 자리에서 바로 수치와 핵심 분석 결론을 2~3문장으로 즉시 완결 보고하세요)")
+                    if math_ctx:
+                        context_hints.append(f"{math_ctx['hint']}\n(위 파이썬 계산 결과의 수치를 그대로 인용하세요. 암산·추정 금지. 소수점 자리 안내가 있으면 그 자리까지 밝히세요.)")
+                    if context_hints:
+                        augmented_content = f"{time_prefix}{speaker_label}: {clean_text}\n\n" + "\n\n".join(context_hints)
                     else:
                         augmented_content = f"{time_prefix}{speaker_label}: {clean_text}"
 
@@ -874,6 +1141,11 @@ class TelegramBotWorker(threading.Thread):
                                 print(f"🤫 [{self.display_name}] 회장님 외 발화자에 대한 불필요한 거절({ai_reply}) 전송 차단", flush=True)
                                 ai_reply = None
 
+                    if ai_reply and math_ctx and math_ctx.get("primary") and math_ctx.get("verify_line"):
+                        # 응답에 파이썬 산출값이 없으면 LLM 암산 오답 → 검산값을 덧붙인다
+                        if math_ctx["primary"] not in ai_reply:
+                            print(f"🧮 [{self.display_name}] 수치 오차 감지({math_ctx['primary']} 누락) -> 파이썬 검산값 부착", flush=True)
+                            ai_reply = ai_reply.rstrip() + "\n" + math_ctx["verify_line"]
                     if ai_reply:
                         print(f"🤖 [{self.display_name} 발신]: {ai_reply}", flush=True)
                         with shared_mem_lock:
