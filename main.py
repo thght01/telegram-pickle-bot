@@ -2,15 +2,48 @@ import os
 import re
 import time
 import json
+import hmac
 import requests
 import threading
 from decimal import Decimal, ROUND_HALF_UP
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse
 
 # 텔레그램 봇 토큰들 (환경변수에서만 로드, 하드코딩 절대 금지)
 DEOKYEONG_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 WIFE_BOT_TOKEN = os.environ.get("WIFE_BOT_TOKEN", "")
 SLACK_WEBHOOK_URL = os.environ.get("SLACK_WEBHOOK_URL", "")
+
+# [2026-12-01 보안 패치] 슬랙 브릿지 큐(/api/bridge/*) 인증 잠금
+# 서버 토큰은 Render 환경변수 BRIDGE_AUTH_TOKEN 으로만 주입한다 (코드·레포에 값 금지).
+# Fail-closed: 토큰이 비어 있거나 미설정이면 어떤 브릿지 요청도 절대 통과시키지 않는다.
+BRIDGE_AUTH_TOKEN = os.environ.get("BRIDGE_AUTH_TOKEN", "").strip()
+BRIDGE_PATH_PREFIX = "/api/bridge"
+
+
+def is_bridge_path(path):
+    """쿼리스트링·끝슬래시와 무관하게 /api/bridge/* 여부를 판정한다."""
+    try:
+        clean = urlparse(path or "").path
+    except Exception:
+        clean = path or ""
+    clean = clean.rstrip("/") or "/"
+    return clean == BRIDGE_PATH_PREFIX or clean.startswith(BRIDGE_PATH_PREFIX + "/")
+
+
+def bridge_token_valid(supplied):
+    """X-Bridge-Token 또는 Authorization: Bearer 값을 상수시간 비교. 서버 토큰 미설정 시 항상 False."""
+    if not BRIDGE_AUTH_TOKEN:
+        return False
+    candidate = (supplied or "").strip()
+    if candidate[:7].lower() == "bearer ":
+        candidate = candidate[7:].strip()
+    if not candidate:
+        return False
+    try:
+        return hmac.compare_digest(candidate, BRIDGE_AUTH_TOKEN)
+    except Exception:
+        return False
 
 # 다중 AI 공급자 API 키
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -144,8 +177,49 @@ def forward_to_slack_and_queue(chat_id, msg_id, sender, text, chat_type="group")
             print(f"⚠️ [슬랙 웹훅 예외]: {e}", flush=True)
 
 class HealthHandler(BaseHTTPRequestHandler):
+    # --- 브릿지 인증 게이트 (do_GET / do_POST 공통) ---
+    def _bridge_authorized(self):
+        header = self.headers.get("X-Bridge-Token") or self.headers.get("Authorization") or ""
+        return bridge_token_valid(header)
+
+    def _reject_bridge(self):
+        """토큰 미설정이면 503(오설정), 헤더 누락·불일치면 401. 본문은 절대 반환하지 않는다."""
+        if not BRIDGE_AUTH_TOKEN:
+            status = 503
+            payload = b'{"ok": false, "error": "bridge auth not configured"}'
+        else:
+            status = 401
+            payload = b'{"ok": false, "error": "unauthorized"}'
+        print(f"🚫 [브릿지 차단] {self.command} {self.path} -> {status}", flush=True)
+        self.send_response(status)
+        self.send_header("Content-type", "application/json; charset=utf-8")
+        self.send_header("WWW-Authenticate", 'Bearer realm="bridge"')
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except Exception:
+            pass
+
+    def _discard_body(self, cap=65536):
+        """거부 응답 전에 요청 본문을 버려 클라이언트가 응답을 받고 연결이 깨지지 않게 한다."""
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 0:
+            try:
+                self.rfile.read(min(length, cap))
+            except Exception:
+                pass
+        self.close_connection = True
+
     def do_GET(self):
-        if self.path == "/api/bridge/messages":
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if is_bridge_path(self.path) and not self._bridge_authorized():
+            self._reject_bridge()
+            return
+        if path == "/api/bridge/messages":
             with bridge_queue_lock:
                 data = list(telegram_bridge_queue)
             self.send_response(200)
@@ -159,11 +233,17 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"status": "ok", "service": "telegram-pickle-bot", "webhook_url": "https://telegram-pickle-bot.onrender.com/webhook"}')
 
     def do_POST(self):
+        if is_bridge_path(self.path) and not self._bridge_authorized():
+            self._discard_body()
+            self._reject_bridge()
+            return
         content_length = int(self.headers.get("Content-Length", 0))
         post_data = self.rfile.read(content_length).decode("utf-8", errors="ignore") if content_length > 0 else ""
         print(f"📥 [웹훅 POST 수신 경로: {self.path}]: {post_data[:200]}", flush=True)
 
-        if self.path == "/api/bridge/reply":
+        post_path = urlparse(self.path).path.rstrip("/") or "/"
+
+        if post_path == "/api/bridge/reply":
             try:
                 body = json.loads(post_data) if post_data else {}
                 target_chat_id = body.get("chat_id")
@@ -185,7 +265,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 print(f"⚠️ [텔레그램 회신 실패]: {e}", flush=True)
 
-        elif self.path == "/api/bridge/ack":
+        elif post_path == "/api/bridge/ack":
             try:
                 body = json.loads(post_data) if post_data else {}
                 acked_ids = set(body.get("ids", []))
@@ -200,7 +280,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 pass
 
-        elif self.path == "/api/bridge/slack_webhook":
+        elif post_path == "/api/bridge/slack_webhook":
             try:
                 body = json.loads(post_data) if post_data else {}
                 url = body.get("webhook_url", "").strip()

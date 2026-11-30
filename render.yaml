@@ -6,7 +6,9 @@ services:
     startCommand: python main.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
-        value: 8741950885:AAGtUdA5w9-1Fozm2tzDrNhMptBITgNtqsE
+        sync: false
+      - key: BRIDGE_AUTH_TOKEN
+        sync: false
       - key: AI_PROVIDER
         value: openrouter
       - key: AI_API_KEY
